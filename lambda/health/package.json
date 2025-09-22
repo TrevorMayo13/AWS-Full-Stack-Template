@@ -1,0 +1,8 @@
+{
+  "name": "health-function",
+  "version": "1.0.0",
+  "description": "Health check Lambda function",
+  "main": "handler.js",
+  "dependencies": {},
+  "devDependencies": {}
+}

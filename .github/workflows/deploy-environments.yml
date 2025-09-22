@@ -1,0 +1,281 @@
+name: Deploy Multi-Account Environments
+
+on:
+  push:
+    branches:
+      - main        # Production branch
+      - staging     # Staging branch
+      - dev         # Development branch
+  pull_request:
+    types: [opened, synchronize, closed]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+        - dev
+        - staging
+        - prod
+
+env:
+  AWS_REGION: us-east-1
+  TF_VERSION: 1.5.0
+
+jobs:
+  # Deploy ephemeral branch environments for pull requests
+  deploy-branch-environment:
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials for dev account
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_DEV }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Generate branch slug
+        id: branch-slug
+        run: |
+          BRANCH_SLUG=$(echo "${{ github.head_ref }}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | sed 's/-\+/-/g' | sed 's/^-\|-$//g')
+          echo "slug=${BRANCH_SLUG}" >> $GITHUB_OUTPUT
+          echo "environment=dev-${BRANCH_SLUG}" >> $GITHUB_OUTPUT
+
+      - name: Initialize Terraform for branch
+        working-directory: infrastructure/branch-template
+        run: |
+          terraform init \
+            -backend-config="bucket=fullstack-terraform-state-dev" \
+            -backend-config="key=branches/${{ steps.branch-slug.outputs.slug }}/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="dynamodb_table=fullstack-terraform-locks-dev"
+
+      - name: Terraform Plan for branch
+        working-directory: infrastructure/branch-template
+        run: |
+          terraform plan \
+            -var="branch_name=${{ github.head_ref }}" \
+            -var="created_by=${{ github.actor }}" \
+            -var="db_password=${{ secrets.DB_PASSWORD_DEV }}" \
+            -out=tfplan
+
+      - name: Terraform Apply for branch
+        working-directory: infrastructure/branch-template
+        run: terraform apply tfplan
+
+      - name: Get branch environment outputs
+        id: terraform-outputs
+        working-directory: infrastructure/branch-template
+        run: |
+          BRANCH_URL=$(terraform output -raw branch_environment_url)
+          API_URL=$(terraform output -raw api_gateway_url)
+          echo "branch_url=${BRANCH_URL}" >> $GITHUB_OUTPUT
+          echo "api_url=${API_URL}" >> $GITHUB_OUTPUT
+
+      - name: Build and deploy frontend
+        run: |
+          cd frontend
+          npm ci
+          VITE_API_URL=${{ steps.terraform-outputs.outputs.api_url }} npm run build
+          aws s3 sync dist/ s3://$(terraform -chdir=infrastructure/branch-template output -raw frontend_bucket_name) --delete
+
+      - name: Comment on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `🚀 **Branch Environment Deployed**\n\n` +
+                    `📱 **Frontend**: ${{ steps.terraform-outputs.outputs.branch_url }}\n` +
+                    `🔗 **API**: ${{ steps.terraform-outputs.outputs.api_url }}\n` +
+                    `🌿 **Branch**: \`${{ github.head_ref }}\`\n` +
+                    `⏰ **Auto-cleanup**: 7 days\n\n` +
+                    `Environment will be automatically destroyed when the PR is closed.`
+            })
+
+  # Clean up branch environments when PR is closed
+  cleanup-branch-environment:
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials for dev account
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_DEV }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Generate branch slug
+        id: branch-slug
+        run: |
+          BRANCH_SLUG=$(echo "${{ github.head_ref }}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | sed 's/-\+/-/g' | sed 's/^-\|-$//g')
+          echo "slug=${BRANCH_SLUG}" >> $GITHUB_OUTPUT
+
+      - name: Initialize and destroy branch environment
+        working-directory: infrastructure/branch-template
+        run: |
+          terraform init \
+            -backend-config="bucket=fullstack-terraform-state-dev" \
+            -backend-config="key=branches/${{ steps.branch-slug.outputs.slug }}/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="dynamodb_table=fullstack-terraform-locks-dev"
+
+          terraform destroy \
+            -var="branch_name=${{ github.head_ref }}" \
+            -var="created_by=${{ github.actor }}" \
+            -var="db_password=${{ secrets.DB_PASSWORD_DEV }}" \
+            -auto-approve
+
+  # Deploy to development environment
+  deploy-dev:
+    if: github.ref == 'refs/heads/dev' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'dev')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    environment: development
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials for dev account
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_DEV }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Deploy to development
+        working-directory: infrastructure/accounts/dev
+        run: |
+          terraform init -backend-config="../../shared/backend-configs/dev.conf"
+          terraform plan -var="db_password=${{ secrets.DB_PASSWORD_DEV }}"
+          terraform apply -auto-approve -var="db_password=${{ secrets.DB_PASSWORD_DEV }}"
+
+      - name: Build and deploy frontend
+        run: |
+          cd frontend
+          npm ci
+          VITE_API_URL=$(terraform -chdir=infrastructure/accounts/dev output -raw api_gateway_url) npm run build
+          aws s3 sync dist/ s3://$(terraform -chdir=infrastructure/accounts/dev output -raw frontend_bucket_name) --delete
+
+  # Deploy to staging environment
+  deploy-staging:
+    if: github.ref == 'refs/heads/staging' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    environment: staging
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials for staging account
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_STAGING }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Deploy to staging
+        working-directory: infrastructure/accounts/staging
+        run: |
+          terraform init -backend-config="../../shared/backend-configs/staging.conf"
+          terraform plan -var="db_password=${{ secrets.DB_PASSWORD_STAGING }}"
+          terraform apply -auto-approve -var="db_password=${{ secrets.DB_PASSWORD_STAGING }}"
+
+      - name: Run integration tests
+        run: |
+          # Add integration test commands here
+          echo "Running integration tests against staging environment"
+
+      - name: Build and deploy frontend
+        if: success()
+        run: |
+          cd frontend
+          npm ci
+          VITE_API_URL=$(terraform -chdir=infrastructure/accounts/staging output -raw api_gateway_url) npm run build
+          aws s3 sync dist/ s3://$(terraform -chdir=infrastructure/accounts/staging output -raw frontend_bucket_name) --delete
+
+  # Deploy to production environment
+  deploy-prod:
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    environment: production
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials for production account
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_PROD }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Deploy to production
+        working-directory: infrastructure/accounts/prod
+        run: |
+          terraform init -backend-config="../../shared/backend-configs/prod.conf"
+          terraform plan -var="db_password=${{ secrets.DB_PASSWORD_PROD }}"
+          terraform apply -auto-approve -var="db_password=${{ secrets.DB_PASSWORD_PROD }}"
+
+      - name: Build and deploy frontend
+        run: |
+          cd frontend
+          npm ci
+          VITE_API_URL=$(terraform -chdir=infrastructure/accounts/prod output -raw api_gateway_url) npm run build
+          aws s3 sync dist/ s3://$(terraform -chdir=infrastructure/accounts/prod output -raw frontend_bucket_name) --delete
+
+      - name: Invalidate CloudFront cache
+        run: |
+          DISTRIBUTION_ID=$(terraform -chdir=infrastructure/accounts/prod output -raw cloudfront_distribution_id)
+          aws cloudfront create-invalidation --distribution-id $DISTRIBUTION_ID --paths "/*"

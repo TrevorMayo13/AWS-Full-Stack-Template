@@ -1,0 +1,101 @@
+name: Cleanup Ephemeral Environments
+
+on:
+  schedule:
+    # Run daily at 2 AM UTC to clean up expired environments
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      force_cleanup:
+        description: 'Force cleanup all ephemeral environments'
+        required: false
+        default: 'false'
+        type: boolean
+
+env:
+  AWS_REGION: us-east-1
+  TF_VERSION: 1.5.0
+
+jobs:
+  cleanup-expired-environments:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials for dev account
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_DEV }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: List and cleanup expired environments
+        run: |
+          # List all branch environments in S3 state bucket
+          aws s3 ls s3://fullstack-terraform-state-dev/branches/ --recursive | grep terraform.tfstate$ | while read -r line; do
+            # Extract branch name from S3 key
+            BRANCH_PATH=$(echo "$line" | awk '{print $4}' | sed 's|branches/||' | sed 's|/terraform.tfstate||')
+
+            echo "Checking branch environment: $BRANCH_PATH"
+
+            # Initialize Terraform for this branch
+            cd infrastructure/branch-template
+            terraform init \
+              -backend-config="bucket=fullstack-terraform-state-dev" \
+              -backend-config="key=branches/$BRANCH_PATH/terraform.tfstate" \
+              -backend-config="region=${{ env.AWS_REGION }}" \
+              -backend-config="dynamodb_table=fullstack-terraform-locks-dev" || continue
+
+            # Get environment creation time and TTL
+            CREATED_AT=$(terraform output -raw created_at 2>/dev/null || echo "")
+            CLEANUP_AFTER=$(terraform output -raw cleanup_after 2>/dev/null || echo "")
+            CURRENT_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+            if [ -n "$CLEANUP_AFTER" ] && [ "$CURRENT_TIME" \> "$CLEANUP_AFTER" ] || [ "${{ github.event.inputs.force_cleanup }}" == "true" ]; then
+              echo "Environment $BRANCH_PATH has expired (created: $CREATED_AT, cleanup: $CLEANUP_AFTER)"
+              echo "Destroying environment..."
+
+              # Get branch name for destroy command
+              BRANCH_NAME=$(terraform output -raw branch_name 2>/dev/null || echo "$BRANCH_PATH")
+
+              terraform destroy \
+                -var="branch_name=$BRANCH_NAME" \
+                -var="created_by=automated-cleanup" \
+                -var="db_password=${{ secrets.DB_PASSWORD_DEV }}" \
+                -auto-approve || echo "Failed to destroy $BRANCH_PATH"
+            else
+              echo "Environment $BRANCH_PATH is still active (cleanup after: $CLEANUP_AFTER)"
+            fi
+
+            cd ../..
+          done
+
+      - name: Generate cleanup report
+        run: |
+          echo "## Ephemeral Environment Cleanup Report" > cleanup-report.md
+          echo "**Date:** $(date -u)" >> cleanup-report.md
+          echo "**Force Cleanup:** ${{ github.event.inputs.force_cleanup }}" >> cleanup-report.md
+          echo "" >> cleanup-report.md
+
+          # List remaining active environments
+          echo "### Active Environments" >> cleanup-report.md
+          aws s3 ls s3://fullstack-terraform-state-dev/branches/ --recursive | grep terraform.tfstate$ | while read -r line; do
+            BRANCH_PATH=$(echo "$line" | awk '{print $4}' | sed 's|branches/||' | sed 's|/terraform.tfstate||')
+            echo "- $BRANCH_PATH" >> cleanup-report.md
+          done
+
+      - name: Upload cleanup report
+        uses: actions/upload-artifact@v4
+        with:
+          name: cleanup-report-${{ github.run_number }}
+          path: cleanup-report.md
+          retention-days: 30
